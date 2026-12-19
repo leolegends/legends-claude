@@ -36,7 +36,7 @@ import { DEFAULT_SETTINGS, FULL_EFFECTS, accentColor, effectsOf, mascotOf, sanit
 import type { Effects } from './settings'
 import { playCue } from './sound'
 import type { Cue } from './sound'
-import { backendOf, zoomOf } from './stage'
+import { backendOf, stepsDue, zoomOf } from './stage'
 import type { Abilities, Pixels } from './stage'
 import { drawStage } from './stage-draw'
 import { offeredBy } from './stage-node'
@@ -166,7 +166,7 @@ const hasWork = (list: readonly Agent[], now: number) =>
 
 // Um quadro da cena: a demonstração marca os seus eventos, os ajudantes acompanham os agentes, tudo anda.
 // A cena de antes do passo fica guardada: é dela que o palco em pixels desliza até a nova.
-const stepScene = ($: EngineInterface, list: readonly Agent[], now: number) =>
+const stepScene = ($: EngineInterface, list: readonly Agent[], now: number, at = now) =>
   onStage($, () => {
     // As medidas do mundo são as do último desenho: no tamanho dobrado, as de uma barra com a metade das colunas.
     const geo = fx.hasStage ? geometry(Math.floor((lastBandColumns - BAR_RIGHT_PAD) / lastZoom)) : null
@@ -183,7 +183,7 @@ const stepScene = ($: EngineInterface, list: readonly Agent[], now: number) =>
     }
     shownSim = syncHelpers(sim, list)
     sim = step(shownSim, geo)
-    steppedAt = now
+    steppedAt = at
     if (demoFrame > DEMO_FRAMES) {
       demoFrame = -1
       setScene(EMPTY_SIM) // o que a demonstração construiu não fica para a sessão
@@ -267,7 +267,9 @@ async function tick($: EngineInterface) {
     } else {
       quietSince = null
     }
-    stepScene($, list, now)
+    // A cena anda pelo relógio: um quadro atrasado dá os passos que faltaram (stage.ts, stepsDue).
+    const due = stepsDue(now, steppedAt, fx.frameMs)
+    for (let i = 0; i < due.steps; i++) stepScene($, list, now, due.at)
     await update($, frame, f => (f + 1) % FRAME_WRAP) // por último: o redesenho já vê a cena deste quadro
     if (hasWork(list, now)) return
     stopTicker()
@@ -284,6 +286,7 @@ const ensureTicker = ($: EngineInterface) => {
   if (ticker && tickerMs === fx.frameMs) return
   stopTicker()
   tickerMs = fx.frameMs
+  steppedAt = 0 // a cena estava parada (ou mudou de ritmo): o primeiro passo é agora, sem atraso para alcançar
   ticker = $.clock.every(fx.frameMs, () => void tick($))
 }
 

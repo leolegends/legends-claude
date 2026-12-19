@@ -12,7 +12,7 @@ import type { Geo, Sim, Worker } from './sim'
 import { SPINNER } from './effects'
 import { sparkAt } from './power'
 import type { Tier } from './power'
-import { IMAGE_SCALE, PROBE_PNG, alphaOf, backendOf, codeOf, isPixelRefusal, paintEvery, rasterCells, stageImage, stageSvg, zoomOf } from './stage'
+import { IMAGE_SCALE, PROBE_PNG, alphaOf, backendOf, codeOf, isPixelRefusal, paintEvery, rasterCells, stageImage, stageSvg, stepsDue, zoomOf } from './stage'
 import type { Abilities } from './stage'
 
 const geo = geometry(80) as Geo
@@ -72,6 +72,48 @@ describe('o tamanho do palco', () => {
   test('e quando a barra tem altura para oito linhas de palco, a régua, o cabeçalho e uma folga', () => {
     expect(zoomOf(true, 200, 11)).toBe(2)
     expect(zoomOf(true, 200, 10)).toBe(1)
+  })
+})
+
+describe('os passos da cena pelo relógio', () => {
+  test('um quadro na hora dá um passo, e o instante anda um quadro', () => {
+    expect(stepsDue(1_080, 1_000, 80)).toEqual({ steps: 1, at: 1_080 })
+  })
+
+  test('um quadro atrasado dá os passos que faltaram, sem perder o resto do atraso', () => {
+    // com o engine ocupado o quadro chegou 230 ms depois: quase três quadros de 80 ms
+    expect(stepsDue(1_230, 1_000, 80)).toEqual({ steps: 3, at: 1_240 })
+    expect(stepsDue(1_180, 1_000, 80)).toEqual({ steps: 2, at: 1_160 })
+  })
+
+  test('um quadro adiantado não anda a cena; um pouco antes da hora já conta', () => {
+    expect(stepsDue(1_030, 1_000, 80)).toEqual({ steps: 0, at: 1_000 })
+    expect(stepsDue(1_065, 1_000, 80)).toEqual({ steps: 1, at: 1_080 })
+  })
+
+  test('muito atrás, a cena dá no máximo quatro passos e larga o atraso', () => {
+    expect(stepsDue(9_000, 1_000, 80)).toEqual({ steps: 4, at: 9_000 })
+  })
+
+  test('sem passo anterior, ou com números estragados, um passo agora', () => {
+    expect(stepsDue(5_000, 0, 80)).toEqual({ steps: 1, at: 5_000 })
+    expect(stepsDue(5_000, 1_000, 0)).toEqual({ steps: 1, at: 5_000 })
+  })
+
+  test('pelo relógio, a velocidade é a mesma com quadros na hora e com quadros atrasados', () => {
+    const walk = (every: number, until: number) => {
+      let at = 0
+      let steps = 0
+      for (let now = 1_000; now <= until; now += every) {
+        const due = stepsDue(now, at, 80)
+        steps += due.steps
+        at = due.at
+      }
+      return steps
+    }
+    // dez segundos a 80 ms: 125 passos, quer os quadros cheguem a cada 80 ms, quer a cada 230
+    expect(walk(80, 11_000)).toBe(126)
+    expect(Math.abs(walk(230, 11_000) - 126)).toBeLessThanOrEqual(2)
   })
 })
 

@@ -2,7 +2,7 @@ import type { EngineInterface, RenderElement } from 'claude-code'
 
 import { hdScene } from './hd'
 import type { Zoom } from './hd'
-import { askPixels, canRepaint, dropStage, watchStage } from './painter'
+import { askPixels, canRepaint, dropStage, freshImage, watchStage } from './painter'
 import type { Host } from './painter'
 import type { Line, Part } from './parts'
 import type { Power } from './power'
@@ -64,7 +64,9 @@ export function drawStage($: EngineInterface, e: BandInput, table: object, input
   const scene = geo && hasScene(cur) && backend !== 'text'
     ? host.guard(() => hdScene({ prev, cur, alpha, geo, hud, powers, ...look, trace: backend === 'raster' ? 'blocks' : 'pixels', zoom }), null)
     : null
-  const node = scene ? host.guard(() => stageNode(table, backend, scene, look, alt), null) : null
+  // Com o pintor em curso, a imagem que ele acabou de montar serve: a pintura seguinte já a troca.
+  const reused = scene && isTerminal && backend === 'image' ? freshImage(scene.columns, scene.rows, now, live.frameMs * 2) : null
+  const node = scene ? host.guard(() => stageNode(table, backend, scene, look, alt, reused), null) : null
   if (isTerminal) {
     if (node && scene && geo && (backend === 'image' || backend === 'raster'))
       watchStage($, { requestId: e.requestId, backend, columns: scene.columns, rows: scene.rows }, { geo, zoom, hud, powers, look }, host, now)

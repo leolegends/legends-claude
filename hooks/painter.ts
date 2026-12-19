@@ -30,6 +30,10 @@ const PROBE_REST_MS = 5_000 // sem resposta depois disso tudo, quanto se espera 
 const MISSES_MAX = 8 // tantas pinturas recusadas em seguida: o palco descansa antes de ser repintado de novo
 const REST_MS = 1_000 // quanto ele descansa
 const FAILURES_MAX = 3 // tantas pinturas que estouram em seguida: esta versão não tem `blit` que funcione
+// No sandbox dos mods montar a imagem do palco custa dezenas de milissegundos. As pinturas ficam com no
+// máximo um terço do tempo: depois de uma que levou X, a seguinte espera 3X. O resto fica para o
+// relógio da cena, o desenho da barra e o próprio Claude Code.
+const PAINT_LOAD = 3
 
 /** O palco que o último desenho da barra pôs no terminal: onde, de que tipo e de que tamanho. */
 export type Mount = { requestId: string; backend: 'image' | 'raster'; columns: number; rows: number }
@@ -67,6 +71,9 @@ let view: StageView | null = null
 let host: Host | null = null
 let isProbing = false
 let probeAfter = -Infinity // antes disso não se pergunta de novo ao terminal
+let paintReadyAt = -Infinity // antes disso não se monta outra imagem: a última custou caro
+let paintedFinal: Sim | null = null // a cena cujo fim do caminho já foi pintado: pintá-lo de novo daria a mesma imagem
+let lastImage: { png: string; columns: number; rows: number; at: number } | null = null // a última imagem que o pintor montou
 let era = 0 // a sessão em curso: o que ficou no ar da anterior (uma pintura, uma pergunta) não mexe nesta
 
 /** Dá para repintar o palco no lugar: `$.ui.blit` não falhou nesta sessão. */
@@ -82,7 +89,16 @@ const stopPainter = () => {
   painter?.cancel()
   painter = null
   painterMs = 0
+  paintedFinal = null
 }
+
+/**
+ * A última imagem que o pintor montou para um palco deste tamanho, se é de há menos de `maxAge` ms e
+ * ele segue pintando: o desenho da barra a reusa em vez de montar outra (a pintura seguinte a troca
+ * pela cena de agora). `null` quando não há uma que sirva.
+ */
+export const freshImage = (columns: number, rows: number, now: number, maxAge: number): string | null =>
+  painter && lastImage && lastImage.columns === columns && lastImage.rows === rows && now - lastImage.at <= maxAge ? lastImage.png : null
 
 // O terminal não está desenhando a imagem do palco: o palco volta aos blocos. A resposta vai para o
 // estado (a barra se redesenha sozinha) e a próxima pergunta espera um pouco. `no` quando ele disse
@@ -147,9 +163,22 @@ async function paint($: EngineInterface) {
     const now = await $.clock.now()
     const tween = source.tween()
     const alpha = alphaOf(now, tween.steppedAt, tween.frameMs)
+    const isFinal = alpha >= 1
+    // o fim do caminho desta cena já está na tela, ou a última imagem ainda pede descanso: nada a montar
+    if ((isFinal && tween.cur === paintedFinal) || now < paintReadyAt) {
+      // só para com o fim do caminho já na tela; adiada pelo custo, a pintura do fim vem na próxima vez
+      if (born === era && !tween.isRunning && isFinal && tween.cur === paintedFinal) stopPainter()
+      return
+    }
     const payload = source.guard(() => stagePayload(target.backend, seen, tween, alpha), null)
+    const built = await $.clock.now()
+    if (born === era) {
+      paintReadyAt = now + (built - now) * PAINT_LOAD
+      paintedFinal = isFinal ? tween.cur : null
+      if (payload?.source) lastImage = { png: payload.source.png, columns: target.columns, rows: target.rows, at: built }
+    }
     if (payload && born === era) await send($, target, payload, now, source.report, born)
-    if (born === era && !tween.isRunning && alpha >= 1) stopPainter() // a cena parou, e o fim do caminho já foi pintado
+    if (born === era && !tween.isRunning && isFinal) stopPainter() // a cena parou, e o fim do caminho já foi pintado
   } catch (err) {
     source.report('paint', err) // esta pintura se perdeu; a próxima tenta de novo
   } finally {
@@ -182,6 +211,7 @@ export function watchStage($: EngineInterface, mount: Mount, seen: StageView, le
 export const dropStage = () => {
   mounted = null
   view = null
+  lastImage = null
   stopPainter()
 }
 
@@ -258,6 +288,7 @@ export const resetPainter = () => {
   failures = 0
   misses = 0
   restUntil = -Infinity
+  paintReadyAt = -Infinity
   isPainting = false
   isProbing = false
   probeAfter = -Infinity
