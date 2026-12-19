@@ -151,26 +151,98 @@ const putCopy = (sink: Sink, length: number, distance: number) => {
   }
 }
 
+// A linha de pixels do quadro (a diferença para a de cima, o filtro "up") é escrita sem montar a
+// linha ampliada: um trecho de pixels iguais, já repetidos pela ampliação, vira o primeiro pixel por
+// extenso e uma cópia dele. O sandbox dos mods roda o JavaScript dezenas de vezes mais devagar que um
+// motor com JIT: cada passada a menos por byte é o que deixa o palco em pixels caber num quadro.
+
 const isSamePixel = (row: Uint8Array, a: number, b: number) =>
   row[a] === row[b] && row[a + 1] === row[b + 1] && row[a + 2] === row[b + 2] && row[a + 3] === row[b + 3]
+
+const isZero = (bytes: Uint8Array) => {
+  for (let i = 0; i < bytes.length; i++) if (bytes[i] !== 0) return false
+  return true
+}
 
 const isSameRow = (a: Uint8Array, b: Uint8Array) => {
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
   return true
 }
 
-// Uma linha (o byte do filtro e os pixels): igual à anterior, é uma cópia dela inteira; senão, cada
-// pixel sai por extenso, e um trecho de pixels iguais é uma cópia do primeiro.
-const putRow = (sink: Sink, row: Uint8Array, previous: Uint8Array | null) => {
-  if (previous && row.length <= WINDOW && isSameRow(row, previous)) return putCopy(sink, row.length, row.length)
-  putSymbol(sink, row[0] ?? 0)
-  for (let at = 1; at < row.length;) {
-    for (let c = 0; c < CHANNELS; c++) putSymbol(sink, row[at + c] ?? 0)
+// A soma de conferência que vai sendo feita: só existe dentro de `encodePng`.
+type Sum = { low: number; high: number }
+
+// `count` bytes iguais a `value` somados de uma vez: low anda count×value, high soma cada low parcial.
+const sumRun = (sum: Sum, value: number, count: number) => {
+  sum.high = (sum.high + count * sum.low + (value * count * (count + 1)) / 2) % ADLER_MOD
+  sum.low = (sum.low + value * count) % ADLER_MOD
+}
+
+// Um pixel (quatro bytes) repetido `times` vezes, somado de uma vez.
+const sumPixels = (sum: Sum, row: Uint8Array, at: number, times: number) => {
+  const b0 = row[at] ?? 0
+  const b1 = row[at + 1] ?? 0
+  const b2 = row[at + 2] ?? 0
+  const b3 = row[at + 3] ?? 0
+  const total = b0 + b1 + b2 + b3
+  const inner = 4 * b0 + 3 * b1 + 2 * b2 + b3 // o que um pixel soma em high, além de 4×low
+  sum.high = (sum.high + 4 * times * sum.low + 2 * total * times * (times - 1) + inner * times) % ADLER_MOD
+  sum.low = (sum.low + total * times) % ADLER_MOD
+}
+
+// A linha `y` do quadro como diferença para a de cima, um pixel do quadro por pixel (sem ampliar).
+const deltaRow = (frame: Frame, y: number, out: Uint8Array): Uint8Array => {
+  const stride = frame.width * CHANNELS
+  const here = y * stride
+  if (y === 0) {
+    for (let i = 0; i < stride; i++) out[i] = frame.data[here + i] ?? 0
+    return out
+  }
+  const above = here - stride
+  for (let i = 0; i < stride; i++) out[i] = ((frame.data[here + i] ?? 0) - (frame.data[above + i] ?? 0)) & 0xff
+  return out
+}
+
+// Uma linha de pixels ampliada `scale` vezes na horizontal: o filtro, e cada trecho de pixels iguais
+// como o primeiro por extenso e uma cópia dele. A soma de conferência anda junto.
+const putPixels = (sink: Sink, sum: Sum, delta: Uint8Array, scale: number) => {
+  putSymbol(sink, FILTER_UP)
+  sumRun(sum, FILTER_UP, 1)
+  for (let at = 0; at < delta.length;) {
     let next = at + CHANNELS
-    while (next < row.length && isSamePixel(row, at, next)) next += CHANNELS
-    if (next > at + CHANNELS) putCopy(sink, next - at - CHANNELS, CHANNELS)
+    while (next < delta.length && isSamePixel(delta, at, next)) next += CHANNELS
+    const times = ((next - at) / CHANNELS) * scale
+    for (let c = 0; c < CHANNELS; c++) putSymbol(sink, delta[at + c] ?? 0)
+    if (times > 1) putCopy(sink, (times - 1) * CHANNELS, CHANNELS)
+    sumPixels(sum, delta, at, times)
     at = next
   }
+}
+
+// Uma linha toda de zeros (a cópia de uma linha que a ampliação repete na vertical, já filtrada).
+const putZeros = (sink: Sink, sum: Sum, rowLength: number) => {
+  putSymbol(sink, FILTER_UP)
+  sumRun(sum, FILTER_UP, 1)
+  const rest = rowLength - 1
+  if (rest >= MATCH_MIN + 1) {
+    putSymbol(sink, 0)
+    putCopy(sink, rest - 1, 1)
+  } else {
+    for (let i = 0; i < rest; i++) putSymbol(sink, 0)
+  }
+  sumRun(sum, 0, rest)
+}
+
+// Uma linha igual à anterior: uma cópia dela inteira.
+const putSame = (sink: Sink, sum: Sum, rowLength: number, isZeroRow: boolean, delta: Uint8Array, scale: number) => {
+  putCopy(sink, rowLength, rowLength)
+  if (isZeroRow) {
+    sumRun(sum, FILTER_UP, 1)
+    sumRun(sum, 0, rowLength - 1)
+    return
+  }
+  sumRun(sum, FILTER_UP, 1)
+  for (let at = 0; at < delta.length; at += CHANNELS) sumPixels(sum, delta, at, scale)
 }
 
 // Os bytes de uma linha no pior caso (cada um com 9 bits), com folga.
@@ -192,22 +264,6 @@ const setU32 = (bytes: Uint8Array, at: number, value: number) => {
 
 const setText = (bytes: Uint8Array, at: number, text: string) => [...text].forEach((ch, i) => (bytes[at + i] = ch.charCodeAt(0)))
 
-// A linha `y` do quadro como diferença para a de cima, cada pixel repetido `scale` vezes.
-const upRow = (frame: Frame, y: number, scale: number, rowLength: number): Uint8Array => {
-  const row = new Uint8Array(rowLength)
-  row[0] = FILTER_UP
-  const stride = frame.width * CHANNELS
-  for (let x = 0; x < frame.width; x++) {
-    for (let c = 0; c < CHANNELS; c++) {
-      const here = frame.data[y * stride + x * CHANNELS + c] ?? 0
-      const above = y > 0 ? (frame.data[(y - 1) * stride + x * CHANNELS + c] ?? 0) : 0
-      const delta = (here - above) & 0xff
-      for (let s = 0; s < scale; s++) row[1 + (x * scale + s) * CHANNELS + c] = delta
-    }
-  }
-  return row
-}
-
 const EMPTY_FRAME: Frame = { width: 1, height: 1, data: new Uint8ClampedArray(CHANNELS) }
 
 /**
@@ -219,8 +275,6 @@ export const encodePng = (source: Frame, scale = 1): Uint8Array => {
   const frame = source.width > 0 && source.height > 0 && source.data.length >= source.width * source.height * CHANNELS ? source : EMPTY_FRAME
   const zoom = Number.isInteger(scale) && scale >= 1 ? scale : 1
   const rowLength = 1 + frame.width * zoom * CHANNELS
-  const still = new Uint8Array(rowLength) // uma linha igual à de cima: o filtro e só zeros
-  still[0] = FILTER_UP
 
   let sink: Sink = { bytes: new Uint8Array(Math.max(FIRST_ROOM, ZLIB_AT + worstOf(rowLength) + TAIL)), at: ZLIB_AT, hold: 0, held: 0 }
   sink.bytes.set(SIGNATURE)
@@ -234,17 +288,28 @@ export const encodePng = (source: Frame, scale = 1): Uint8Array => {
   sink.bytes.set(ZLIB_HEADER, sink.at)
   sink.at += ZLIB_HEADER.length
   put(sink, 0b011, 3) // um bloco só, o último, de Huffman fixo
-  let sum: Adler = { low: 1, high: 0 }
-  let previous: Uint8Array | null = null
+  const sum: Sum = { low: 1, high: 0 }
+  const delta = new Uint8Array(frame.width * CHANNELS)
+  const previous = new Uint8Array(frame.width * CHANNELS)
+  const canCopyRow = rowLength <= WINDOW
+  // O que foi a linha anterior da imagem: nenhuma, uma de zeros, ou a linha de pixels em `previous`.
+  let last: 'none' | 'zeros' | 'pixels' = 'none'
   for (let y = 0; y < frame.height; y++) {
-    const first = upRow(frame, y, zoom, rowLength)
-    // a linha do quadro, e depois as cópias dela que a ampliação pede: iguais à de cima
-    for (let copy = 0; copy < zoom; copy++) {
-      const row = copy === 0 ? first : still
+    deltaRow(frame, y, delta)
+    const isZeroRow = isZero(delta)
+    sink = grown(sink, worstOf(rowLength) + TAIL)
+    const isSame = canCopyRow && (last === 'zeros' ? isZeroRow : last === 'pixels' && zoom === 1 && isSameRow(delta, previous))
+    if (isSame) putSame(sink, sum, rowLength, isZeroRow, delta, zoom)
+    else if (isZeroRow) putZeros(sink, sum, rowLength)
+    else putPixels(sink, sum, delta, zoom)
+    last = isZeroRow ? 'zeros' : 'pixels'
+    previous.set(delta)
+    // as cópias que a ampliação pede: depois do filtro "up", linhas só de zeros
+    for (let copy = 1; copy < zoom; copy++) {
       sink = grown(sink, worstOf(rowLength) + TAIL)
-      putRow(sink, row, previous)
-      sum = adlerOver(row, sum)
-      previous = row
+      if (canCopyRow && last === 'zeros') putSame(sink, sum, rowLength, true, delta, zoom)
+      else putZeros(sink, sum, rowLength)
+      last = 'zeros'
     }
   }
   putSymbol(sink, END_OF_BLOCK)

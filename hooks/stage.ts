@@ -64,6 +64,24 @@ export const alphaOf = (now: number, steppedAt: number, frameMs: number): number
   return Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 1
 }
 
+const CATCH_UP_MAX = 4 // quantos passos um quadro atrasado dá de uma vez; mais atrás que isso, a cena larga o atraso
+const EARLY = 0.25 // um quadro que chega até um quarto antes da hora já conta como o seguinte: o relógio do engine oscila
+
+/**
+ * Quantos passos a cena dá agora e em que instante fica o último. A cena anda pelo relógio, não pela
+ * conta de quadros que rodaram: com o engine ocupado (desenhando uma imagem, por exemplo) os quadros
+ * chegam atrasados ou nem chegam, e contar só os que chegaram fazia os bichos andarem mais devagar. O
+ * instante fica na grade dos quadros, para o resto do atraso não se perder; muito atrás, ele volta a
+ * ser agora. Sem passo anterior (a cena parada), um passo, agora.
+ */
+export const stepsDue = (now: number, steppedAt: number, frameMs: number): { steps: number; at: number } => {
+  if (!(steppedAt > 0) || !(frameMs > 0) || !Number.isFinite(now)) return { steps: 1, at: now }
+  const due = Math.floor((now - steppedAt) / frameMs + EARLY)
+  if (due < 1) return { steps: 0, at: steppedAt }
+  if (due > CATCH_UP_MAX) return { steps: CATCH_UP_MAX, at: now }
+  return { steps: due, at: steppedAt + due * frameMs }
+}
+
 /** De quanto em quanto tempo o palco é repintado, em milissegundos: um número inteiro de vezes por quadro da simulação. */
 export const paintEvery = (frameMs: number): number => Math.round(frameMs / Math.max(1, Math.round(frameMs / PAINT_MS)))
 
